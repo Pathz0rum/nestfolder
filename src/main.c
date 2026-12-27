@@ -112,7 +112,7 @@ void nest_log(const char *fmt, ...)
 	int n = sceClibVsnprintf(buf, sizeof(buf) - 2, fmt, ap);
 	va_end(ap);
 	if (n < 0) return;
-	if (n > (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 2;
+	if (n >= (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 3;
 	buf[n++] = '\n';
 	buf[n]   = '\0';
 
@@ -409,7 +409,8 @@ static uint32_t open_hook(uint32_t h, uint32_t a, uint32_t b, uint32_t c)
 {
 	uint32_t obj = rd32(h);
 	uint32_t fc = open_folder_now();
-	if (in_internal || !obj)
+	if (!ptr_ok(obj)) return 0;
+	if (in_internal)
 		return ((fn4_t)TAI_NEXT(ref_open))(h, a, b, c);
 	uint32_t *pview = (uint32_t *)(shell_seg1 + shell_profile->seg1_view);
 	uint32_t r;
@@ -450,7 +451,12 @@ static uint32_t open_hook(uint32_t h, uint32_t a, uint32_t b, uint32_t c)
 		((fn4_t)TAI_NEXT(ref_close))(0, 0, 0, 0);
 		uint32_t pv = *pview;
 		uint32_t destroy = rd32(rd32(pv) + 4);
-		if (pv && destroy >= shell_seg0_lo && destroy < shell_seg0_hi) {
+		if (pv && (destroy < shell_seg0_lo || destroy >= shell_seg0_hi)) {
+			in_internal = 0;
+			nest_clear();
+			return 0;
+		}
+		if (pv) {
 			*pview = 0;
 			((void (*)(uint32_t))destroy)(pv);
 		}
@@ -559,10 +565,11 @@ static uint32_t isfolder_hook(uint32_t item)
 	uint32_t rec = rd32(item + 0x34);
 	uint32_t is_folder = (rec && rd32(rec + 0x24) == 5) ? 1u : 0u;
 	if (lr == gate1_ret || lr == gate2_ret) {
+		if (!ptr_ok(rec)) return 1;
 		/* Burada "item" suruklenen oge; donus 1 = birakmayi reddet. */
 		if (open_folder_now() == 0) {
 			/* ana menu: serbest; titleId'si bos klasor baska klasore giremez */
-			if (!ptr_ok(rec) || (is_folder && (rd32(rec + 0x2c) != 9 || !span_ok(rd32(rec + 0x28),9) || has_subfolder(rec)))) return 1u;
+			if (is_folder && (rd32(rec + 0x2c) != 9 || !span_ok(rd32(rec + 0x28),9) || has_subfolder(rec))) return 1u;
 			return 0u;
 		}
 		return is_folder;                        /* klasor icinde: sadece uygulama */
@@ -1190,7 +1197,7 @@ static uint32_t moveend_hook(uint32_t page, uint32_t icon, uint32_t a2, uint32_t
 		kill_begin(irec, pobj, pctrl, 0, rd32(inner + 0x20), 0);
 		r = next(page, icon, a2, a3);
 		kill_ctx.on = 0;
-		if (kill_ctx.done) {
+		if (kill_ctx.done && !kill_ctx.outer) {
 			/* Ic klasor bosaldi ve silindi: ust klasore don */
 			kill_ctx.done = 0;
 			list_remove(pobj, irec);
@@ -1306,6 +1313,7 @@ static int shell_profile_matches(const uint8_t *seg0, const shell_profile_t *p)
 static const shell_profile_t *shell_profile_find(const uint8_t *seg0,
 		uint32_t seg0_size, uint32_t seg1_size)
 {
+	if (!seg0) return NULL;
 	const shell_profile_t *found = NULL;
 	for (unsigned i = 0; i < sizeof(shell_profiles) / sizeof(shell_profiles[0]); i++) {
 		const shell_profile_t *p = &shell_profiles[i];
@@ -1336,15 +1344,28 @@ static void fldr_mark(int n)
 
 /* app.db'yi ham oku, icindeki tum "FLDRddddd" degerlerini isaretle.
  * Silinmis sayfalardaki eski degerler de sayilir: bu sadece daha temkinli. */
-static void fldr_scan_appdb(void)
+static int fldr_scan_appdb(void)
 {
 	static uint8_t buf[4096 + 8];
 	SceUID fd = sceIoOpen(APP_DB_PATH, SCE_O_RDONLY, 0);
-	if (fd < 0) { nest_log("[tid] cannot open app.db: 0x%08X", (unsigned)fd); return; }
-	int keep = 0;
+	if (fd < 0) return 0;
+	SceIoStat side;
+	uint8_t hdr[100], end[100];
+	if (sceIoGetstat(APP_DB_PATH "-wal",&side)>=0 ||
+	    sceIoRead(fd,hdr,sizeof(hdr))!=sizeof(hdr) ||
+	    !bytes_equal(hdr,(const uint8_t *)"SQLite format 3",16) ||
+	    sceIoLseek(fd,0,SCE_SEEK_SET)!=0) {
+		sceIoClose(fd);
+		return 0;
+	}
+	int keep = 0, ok = 0;
 	for (;;) {
 		int n = sceIoRead(fd, buf + keep, 4096);
-		if (n <= 0) break;
+		if (n <= 0) {
+			ok = n==0 && sceIoLseek(fd,0,SCE_SEEK_SET)==0 &&
+			     sceIoRead(fd,end,sizeof(end))==sizeof(end) && bytes_equal(hdr,end,sizeof(end));
+			break;
+		}
 		int len = keep + n;
 		for (int i = 0; i + 9 <= len; i++) {
 			if (buf[i] != 'F' || buf[i+1] != 'L' || buf[i+2] != 'D' || buf[i+3] != 'R') continue;
@@ -1359,9 +1380,8 @@ static void fldr_scan_appdb(void)
 		keep = len < 8 ? len : 8;
 		for (int i = 0; i < keep; i++) buf[i] = buf[len - keep + i];
 	}
-	sceIoClose(fd);
+	return sceIoClose(fd)>=0 && ok;
 }
-
 static int fldr_alloc(char out[10])
 {
 	while (fldr_next < FLDR_MAX && (fldr_used[fldr_next / 8] & (1u << (fldr_next % 8))))
@@ -1392,10 +1412,11 @@ static int fldr_alloc(char out[10])
  * =================================================================== */
 typedef uint32_t (*fn6_t)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 static int newfolder_on;
+static int mk_busy; /* A single callback slot means only one nested job may be pending. */
 static uint32_t shell_mkfolder;       /* MakeFolder(sayfa, oge&) */
 static fn6_t lsdb_create;             /* (istemci, sayfa, kayit&, klasor&, resim, boyut) */
 
-#define NMK 4
+#define NMK 1
 typedef struct { volatile int on; int folder, hpage; uint32_t slot, hslot, alloc; } mk_t;
 static mk_t mk[NMK];
 static struct { int on; uint32_t page, outer, cb, app_rec; mk_t job; } mf;
@@ -1431,7 +1452,7 @@ static int can_make_here(uint32_t item)
 	uint32_t page = item ? rd32(item + 0x14) : 0, rec = item ? rd32(item + 0x34) : 0;
 	uint32_t outer = open_folder_item();
 	int hp; uint32_t hs;
-	if (!newfolder_on || !page || !rec || page != open_folder_now() || rd32(page + 4) != 2) return 0;
+	if (!__atomic_load_n(&newfolder_on,__ATOMIC_ACQUIRE) || __atomic_load_n(&mk[0].on,__ATOMIC_ACQUIRE) || __atomic_load_n(&mk_busy,__ATOMIC_ACQUIRE) || fldr_next>=FLDR_MAX || !page || !rec || page != open_folder_now() || rd32(page + 4) != 2) return 0;
 	if (nest_depth != 0 || !outer || is_fake_item(outer) || !fi_of(outer)) return 0;
 	if (rd32(rec + 0x24) == 5 || !tid_of(rec) || rd32(item + 0x20) >= 10) return 0;
 	return home_partner(outer, &hp, &hs);
@@ -1450,8 +1471,10 @@ static uint32_t menuctor_hook(uint32_t job, uint32_t icon, uint32_t menu, uint32
  * arar; acik klasordeki ogenin resmini biz yukletiriz. */
 static uint32_t mkdone(uint32_t job, uint32_t arg)
 {
+	uint32_t rec = rd32(job + 0x50);
 	uint32_t r = mf.cb ? ((fn2_t)mf.cb)(job, arg) : 0;
-	uint32_t rec = rd32(job + 0x50), fc = open_folder_now(), outer = open_folder_item();
+	uint32_t fc = open_folder_now(), outer = open_folder_item();
+	__atomic_store_n(&mk_busy,0,__ATOMIC_RELEASE);
 	if (rec && fc && nest_depth == 0)
 		for (int i = 0; i < 10; i++) {
 			uint32_t it = rd32(fc + 8 + 8 * i);
@@ -1473,7 +1496,7 @@ static uint32_t mkfolder_call(uint32_t page, uint32_t icon)
 	uint32_t item = icon ? rd32(icon) : 0, r;
 	fn2_t make = (fn2_t)shell_mkfolder;
 	if (rd32(page + 4) == 0) return make(page, icon);
-	if (!can_make_here(item)) return 0;
+	if (!can_make_here(item) || mf.on || page != rd32(item+0x14)) return 0;
 	sceClibMemset(&mf.job, 0, sizeof(mf.job));
 	mf.page = page;
 	mf.outer = open_folder_item();
@@ -1510,7 +1533,7 @@ static uint32_t dbcreate_call(uint32_t client, uint32_t page, uint32_t icon, uin
 	uint32_t rec = rd32(folder);
 	mk_t *m = 0;
 	for (int i = 0; i < NMK; i++)
-		if (mk[i].on && mk[i].folder == (int)page && rec && rd32(rec + 8) == mk[i].slot) { m = &mk[i]; break; }
+		if (__atomic_load_n(&mk[i].on,__ATOMIC_ACQUIRE) && mk[i].folder == (int)page && rec && rd32(rec + 8) == mk[i].slot) { m = &mk[i]; break; }
 	if (!m) return lsdb_create(client, page, icon, folder, image, size);
 	uint32_t r = swap_icons(client, m), step = 1;
 	if (r == 0) {
@@ -1519,10 +1542,11 @@ static uint32_t dbcreate_call(uint32_t client, uint32_t page, uint32_t icon, uin
 		r = lsdb_create(client, (uint32_t)m->hpage, icon, folder, image, size);
 		*(uint32_t *)(rec + 8) = m->slot;
 		uint32_t r2 = swap_icons(client, m);      /* basarisizsa da simgeler geri doner */
-		if (r == 0 && r2 != 0) { r = r2; step = 3; }
+		if (r2 != 0) { r = r2; step = 3; }
 	}
 	if (r) nest_log("[tid] folder inside folder failed at step %u: 0x%08X", (unsigned)step, (unsigned)r);
-	m->on = 0;
+	if (step==3) __atomic_store_n(&newfolder_on,0,__ATOMIC_RELEASE);
+	__atomic_store_n(&m->on,0,__ATOMIC_RELEASE);
 	return r;
 }
 
@@ -1542,11 +1566,11 @@ static uint32_t mkjob_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3,
 			nest_log("[tid] no free FLDR number left");
 		}
 	}
-	if (mf.on && rec) {
-		int k = 0;
-		while (k < NMK - 1 && mk[k].on) k++;
-		mk[k] = mf.job;
-		mk[k].on = 1;
+	if (mf.on && rec && tid_of(rec) && rd32(rec+0x24)==5 && rd32(rec+0x34)==7 &&
+	    !__atomic_load_n(&mk[0].on,__ATOMIC_ACQUIRE) &&
+	    !__atomic_exchange_n(&mk_busy,1,__ATOMIC_ACQ_REL)) {
+		mk[0] = mf.job;
+		__atomic_store_n(&mk[0].on,1,__ATOMIC_RELEASE);
 		r2 = (uint32_t)mf.job.folder;
 		/* Ust klasorun listesi: uygulama cikti, yeni klasor girdi */
 		list_remove(mf.outer, mf.app_rec);
@@ -1578,6 +1602,7 @@ static void install_hooks(void)
 		nest_log("[nest] sceKernelGetModuleInfo FAIL");
 		return;
 	}
+	if (!mi.segments[1].vaddr) return;
 	const uint8_t *seg0 = mi.segments[0].vaddr;
 	shell_profile = shell_profile_find(seg0, mi.segments[0].memsz, mi.segments[1].memsz);
 	if (!shell_profile) {
@@ -1604,13 +1629,16 @@ static void install_hooks(void)
 		uid_close = hook_at(&ref_close, ti.modid, p->folder_close, (const void *)close_hook);
 		if (uid_close >= 0) {
 			uid_open = hook_at(&ref_open, ti.modid, p->folder_open, (const void *)open_hook);
-			if (uid_open < 0) {
-				taiHookRelease(uid_close, ref_close);
+			if (uid_open < 0 && taiHookRelease(uid_close,ref_close)>=0) {
 				uid_close = -1;
 			}
 		}
 	} else {
 		nest_log("[nest] folder open/close signature mismatch");
+	}
+	if (uid_open < 0 || uid_close < 0) {
+		nest_log("[nest] navigation unavailable, skipping dependent hooks");
+		return;
 	}
 	if (code_matches(seg0 + p->fl_add, EXPECT_FL_ADD, sizeof(EXPECT_FL_ADD)) &&
 	    code_matches(seg0 + p->fl_del, EXPECT_FL_DEL, sizeof(EXPECT_FL_DEL))) {
@@ -1619,7 +1647,12 @@ static void install_hooks(void)
 	} else {
 		nest_log("[nest] folder list signature mismatch");
 	}
-	if (uid_fladd >= 0 && uid_fldel >= 0 &&
+	if (uid_fladd < 0 || uid_fldel < 0) {
+		if (uid_fladd >= 0 && taiHookRelease(uid_fladd,ref_fladd)>=0) uid_fladd=-1;
+		if (uid_fldel >= 0 && taiHookRelease(uid_fldel,ref_fldel)>=0) uid_fldel=-1;
+		return;
+	}
+	if (uid_open >= 0 && uid_close >= 0 && uid_fladd >= 0 && uid_fldel >= 0 &&
 	    thumb_bl_targets(seg0 + p->gate1, seg0 + p->isfolder) &&
 	    thumb_bl_targets(seg0 + p->gate2, seg0 + p->isfolder) &&
 	    code_matches(seg0 + p->isfolder, EXPECT_ISFOLDER, sizeof(EXPECT_ISFOLDER))) {
@@ -1640,8 +1673,7 @@ static void install_hooks(void)
 		uid_reload = hook_at(&ref_reload, ti.modid, p->reload, (const void *)reload_hook);
 		if (uid_reload >= 0) {
 			uid_capfin = hook_at(&ref_capfin, ti.modid, p->capfin, (const void *)capfin_hook);
-			if (uid_capfin < 0) {
-				taiHookRelease(uid_reload, ref_reload);
+			if (uid_capfin < 0 && taiHookRelease(uid_reload,ref_reload)>=0) {
 				uid_reload = -1;
 			}
 		}
@@ -1687,7 +1719,7 @@ static void install_hooks(void)
 	}
 	if (code_matches(seg0 + p->mkfolderjob, EXPECT_MKFOLDERJOB, sizeof(EXPECT_MKFOLDERJOB)) &&
 	    code_matches(seg0 + p->str_assign, EXPECT_STR_ASSIGN, sizeof(EXPECT_STR_ASSIGN))) {
-		fldr_scan_appdb();
+		if (!fldr_scan_appdb()) { nest_log("[tid] incomplete app.db scan, no new IDs"); return; }
 		shell_str_assign = (str_assign_t)((uint32_t)seg0 + p->str_assign + 1);
 		uid_mkjob = hook_at(&ref_mkjob, ti.modid, p->mkfolderjob, (const void *)mkjob_hook);
 	} else {
@@ -1752,6 +1784,8 @@ static void install_dragout(SceUID modid, const uint8_t *seg0, const shell_profi
 	leave_time = thumb_imm16(m) | (thumb_imm16(m + 12) << 16);
 	opened_flag = thumb_imm16(m + 8) | (thumb_imm16(m + 20) << 16);
 	entered_flag = thumb_imm16(m + 30) | (thumb_imm16(m + 34) << 16);
+	if (!ptr_ok(drop_target) || !ptr_ok(leave_time) ||
+	    !span_ok(entered_flag,1) || !span_ok(opened_flag,1)) return;
 	shell_put_icon = (fn5_t)((uint32_t)seg0 + PUT + 1);
 	leave_ret = ((uint32_t)seg0 + LEAVE + 4) | 1u;
 	shell_can_add = (fn2_t)((uint32_t)seg0 + CANADD + 1);
@@ -1761,6 +1795,10 @@ static void install_dragout(SceUID modid, const uint8_t *seg0, const shell_profi
 	if (uid_layout >= 0) uid_moveend = hook_at(&ref_moveend, modid, MOVEEND, (const void *)moveend_hook);
 	if (uid_moveend >= 0) uid_move = hook_at(&ref_move, modid, MOVE, (const void *)move_hook);
 	dragout_on = uid_move >= 0;
+	if (!dragout_on) {
+		if (uid_moveend>=0 && taiHookRelease(uid_moveend,ref_moveend)>=0) uid_moveend=-1;
+		if (uid_layout>=0 && taiHookRelease(uid_layout,ref_layout)>=0) uid_layout=-1;
+	}
 }
 
 /* RemoveApp'in "klasorun son uygulamasi silindi, sayfasini kapat" cagrisi.
@@ -1770,7 +1808,7 @@ static void find_remove_close(const uint8_t *seg0, const shell_profile_t *p)
 	/* ldr r1,[r1,#0xfc]; cbz; ldr r1,[r1,#0x68]; cmp r1,r0; bne; movs r0,#0; bl close */
 	static const uint8_t X_RM[] = {0xd1,0xf8,0xfc,0x10,0x31,0xb1,0x89,0x6e,0x81,0x42,0x03,0xd1,0x00,0x20};
 	uint32_t call = 0xAEF8E + p->isfolder - 0xCF74C;
-	if (uid_close < 0 || uid_fldel < 0 || uid_capture < 0) return;
+	if (uid_close < 0 || uid_fldel < 0 || uid_capture < 0 || call < sizeof(X_RM) || call > p->seg0_size-4) return;
 	if (code_matches(seg0 + call - sizeof(X_RM), X_RM, sizeof(X_RM)) &&
 	    thumb_bl_targets(seg0 + call, seg0 + p->folder_close))
 		remove_close_ret = ((uint32_t)seg0 + call + 4) | 1u;
@@ -1840,7 +1878,12 @@ static void install_newfolder(SceUID modid, const uint8_t *seg0, const shell_pro
 	}
 	if (uid_menusel >= 0) uid_menuctor = hook_at(&ref_menuctor, modid, CTOR, (const void *)menuctor_hook);
 	newfolder_on = uid_menuctor >= 0;
-	if (!newfolder_on) nest_log("[nest] new folder hooks failed");
+	if (!newfolder_on) {
+		if (uid_menusel>=0 && taiInjectRelease(uid_menusel)>=0) uid_menusel=-1;
+		if (uid_mkcall>=0 && taiInjectRelease(uid_mkcall)>=0) uid_mkcall=-1;
+		if (uid_dbcall>=0 && taiInjectRelease(uid_dbcall)>=0) uid_dbcall=-1;
+		nest_log("[nest] new folder hooks failed");
+	}
 }
 
 /* ===================================================================
@@ -1938,19 +1981,19 @@ static int wait_shell_ready(void)
 			mi.size = sizeof(mi);
 			if (sceKernelGetModuleInfo(ti.modid, &mi) >= 0) break;
 		}
-		if (waited >= 60000) return waited;
+		if (waited >= 60000) return -1;
 		sceKernelDelayThread(100 * 1000); waited += 100;
 	}
 	shell_profile = shell_profile_find(mi.segments[0].vaddr,
 		mi.segments[0].memsz, mi.segments[1].memsz);
-	if (!shell_profile) return -1;
+	if (!shell_profile || !mi.segments[1].vaddr) return -1;
 	uint32_t seg1 = (uint32_t)mi.segments[1].vaddr;
 	for (;;) {
 		uint32_t g = rd32(seg1 + shell_profile->seg1_g);
 		if (g && rd32(g + 0x4) && rd32(g + 0x24)) break;
 		if (waited >= 60000) {
-			nest_log("[nest] no Shell ready signal, continuing anyway");
-			return waited;
+			nest_log("[nest] no Shell ready signal, no hooks");
+			return -1;
 		}
 		sceKernelDelayThread(100 * 1000); waited += 100;
 	}
@@ -1973,60 +2016,78 @@ static int setup(SceSize args, void *argp)
 	if (sceIoGetstat(NEST_DATA_DIR "/delay20", &st) >= 0) {
 		sceKernelDelayThread(20 * 1000 * 1000);
 		nest_log("[nest] delay20: waited 20 s");
-	} else {
+	}
+	{
 		int ms = wait_shell_ready();
-		if (ms >= 0) nest_log("[nest] Shell ready, active after %d ms", ms);
+		if (ms < 0) { nest_log("[nest] unsupported or unavailable Shell"); return 0; }
+		nest_log("[nest] Shell ready, active after %d ms", ms);
 	}
 
 	if (sceIoGetstat(DISABLE_PATH, &st) >= 0) {
 		nest_log("[nest] disable file found, plugin off");
-		return sceKernelExitDeleteThread(0);
+		return 0;
 	}
 
 	snapshot_mode = sceIoGetstat(NEST_DATA_DIR "/snapshot", &st) >= 0;
 	if (snapshot_mode) nest_log("[nest] snapshot mode (old copy behaviour)");
 	install_hooks();
-	return sceKernelExitDeleteThread(0);
+	return 0;
 }
 
+static SceUID setup_thread = -1;
 int module_start(SceSize args, void *argp)
 {
 	(void)args; (void)argp;
 	SceUID th = sceKernelCreateThread("nestfolder_setup", setup,
 		0x10000100 + 30, 0x4000, 0, 0, NULL);
-	if (th >= 0) sceKernelStartThread(th, 0, NULL);
+	if (th < 0) return SCE_KERNEL_START_FAILED;
+	setup_thread = th;
+	if (sceKernelStartThread(th, 0, NULL)<0) {
+		sceKernelDeleteThread(th);
+		setup_thread = -1;
+		return SCE_KERNEL_START_FAILED;
+	}
 	return SCE_KERNEL_START_SUCCESS;
 }
 
 int module_stop(SceSize args, void *argp)
 {
 	(void)args; (void)argp;
+	/* Never unload callback code beneath setup or an open fake item. */
+	if (setup_thread >= 0) {
+		SceUInt timeout=0;
+		if (sceKernelWaitThreadEnd(setup_thread,NULL,&timeout)<0) return SCE_KERNEL_STOP_CANCEL;
+		sceKernelDeleteThread(setup_thread);
+		setup_thread=-1;
+	}
+	if (cur_slot>=0 || in_internal || in_reload || ho.on || mf.on ||
+	    __atomic_load_n(&mk_busy,__ATOMIC_ACQUIRE)) return SCE_KERNEL_STOP_CANCEL;
 	dragout_on = 0;
 	newfolder_on = 0;
-	if (uid_ring >= 0) taiInjectRelease(uid_ring);
-	if (uid_menuctor >= 0) taiHookRelease(uid_menuctor, ref_menuctor);
-	if (uid_menusel >= 0) taiInjectRelease(uid_menusel);
-	if (uid_mkcall >= 0) taiInjectRelease(uid_mkcall);
-	if (uid_dbcall >= 0) taiInjectRelease(uid_dbcall);
-	if (uid_move >= 0) taiHookRelease(uid_move, ref_move);
-	if (uid_moveend >= 0) taiHookRelease(uid_moveend, ref_moveend);
-	if (uid_layout >= 0) taiHookRelease(uid_layout, ref_layout);
+	if (uid_ring >= 0) { if (taiInjectRelease(uid_ring) < 0) return SCE_KERNEL_STOP_CANCEL; uid_ring = -1; }
+	if (uid_menuctor >= 0) { if (taiHookRelease(uid_menuctor, ref_menuctor) < 0) return SCE_KERNEL_STOP_CANCEL; uid_menuctor = -1; }
+	if (uid_menusel >= 0) { if (taiInjectRelease(uid_menusel) < 0) return SCE_KERNEL_STOP_CANCEL; uid_menusel = -1; }
+	if (uid_mkcall >= 0) { if (taiInjectRelease(uid_mkcall) < 0) return SCE_KERNEL_STOP_CANCEL; uid_mkcall = -1; }
+	if (uid_dbcall >= 0) { if (taiInjectRelease(uid_dbcall) < 0) return SCE_KERNEL_STOP_CANCEL; uid_dbcall = -1; }
+	if (uid_move >= 0) { if (taiHookRelease(uid_move, ref_move) < 0) return SCE_KERNEL_STOP_CANCEL; uid_move = -1; }
+	if (uid_moveend >= 0) { if (taiHookRelease(uid_moveend, ref_moveend) < 0) return SCE_KERNEL_STOP_CANCEL; uid_moveend = -1; }
+	if (uid_layout >= 0) { if (taiHookRelease(uid_layout, ref_layout) < 0) return SCE_KERNEL_STOP_CANCEL; uid_layout = -1; }
 	ho_end();
 	nest_clear();
 	for (int k = 0; k < NPEND; k++) {
 		if (pend_used[k]) { ref_drop(pend_rctrl[k]); pend_used[k] = 0; }
 		ref_drop(pend_late[k]); pend_late[k] = 0;
 	}
-	if (uid_isfolder >= 0) taiHookRelease(uid_isfolder, ref_isfolder);
-	if (uid_capture >= 0) taiHookRelease(uid_capture, ref_capture);
-	if (uid_fladd >= 0) taiHookRelease(uid_fladd, ref_fladd);
-	if (uid_fldel >= 0) taiHookRelease(uid_fldel, ref_fldel);
-	if (uid_open  >= 0) taiHookRelease(uid_open,  ref_open);
-	if (uid_close >= 0) taiHookRelease(uid_close, ref_close);
-	if (uid_mkjob >= 0) taiHookRelease(uid_mkjob, ref_mkjob);
-	if (uid_capcall >= 0) taiInjectRelease(uid_capcall);
-	if (uid_imgget >= 0) taiHookRelease(uid_imgget, ref_imgget);
-	if (uid_capfin >= 0) taiHookRelease(uid_capfin, ref_capfin);
-	if (uid_reload >= 0) taiHookRelease(uid_reload, ref_reload);
+	if (uid_isfolder >= 0) { if (taiHookRelease(uid_isfolder, ref_isfolder) < 0) return SCE_KERNEL_STOP_CANCEL; uid_isfolder = -1; }
+	if (uid_capture >= 0) { if (taiHookRelease(uid_capture, ref_capture) < 0) return SCE_KERNEL_STOP_CANCEL; uid_capture = -1; }
+	if (uid_fladd >= 0) { if (taiHookRelease(uid_fladd, ref_fladd) < 0) return SCE_KERNEL_STOP_CANCEL; uid_fladd = -1; }
+	if (uid_fldel >= 0) { if (taiHookRelease(uid_fldel, ref_fldel) < 0) return SCE_KERNEL_STOP_CANCEL; uid_fldel = -1; }
+	if (uid_open >= 0) { if (taiHookRelease(uid_open,  ref_open) < 0) return SCE_KERNEL_STOP_CANCEL; uid_open = -1; }
+	if (uid_close >= 0) { if (taiHookRelease(uid_close, ref_close) < 0) return SCE_KERNEL_STOP_CANCEL; uid_close = -1; }
+	if (uid_mkjob >= 0) { if (taiHookRelease(uid_mkjob, ref_mkjob) < 0) return SCE_KERNEL_STOP_CANCEL; uid_mkjob = -1; }
+	if (uid_capcall >= 0) { if (taiInjectRelease(uid_capcall) < 0) return SCE_KERNEL_STOP_CANCEL; uid_capcall = -1; }
+	if (uid_imgget >= 0) { if (taiHookRelease(uid_imgget, ref_imgget) < 0) return SCE_KERNEL_STOP_CANCEL; uid_imgget = -1; }
+	if (uid_capfin >= 0) { if (taiHookRelease(uid_capfin, ref_capfin) < 0) return SCE_KERNEL_STOP_CANCEL; uid_capfin = -1; }
+	if (uid_reload >= 0) { if (taiHookRelease(uid_reload, ref_reload) < 0) return SCE_KERNEL_STOP_CANCEL; uid_reload = -1; }
 	return SCE_KERNEL_STOP_SUCCESS;
 }
