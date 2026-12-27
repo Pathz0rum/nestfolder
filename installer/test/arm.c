@@ -22,6 +22,24 @@ static uint32_t fake_close(uint32_t a,uint32_t b,uint32_t c,uint32_t d) {
 }
 static struct _tai_hook_user op={0,0,fake_open}, cl={0,0,fake_close};
 static const shell_profile_t profile={.seg1_g=0,.seg1_view=4};
+/* Disable log output in fault paths. */
+int sceClibVsnprintf(char *d, SceSize n, const char *fmt, va_list args)
+{ (void)d; (void)n; (void)fmt; (void)args; return -1; }
+static int moves, creates, fail, invalid;
+static uint32_t move_db(uint32_t client,uint32_t fp,uint32_t fs,uint32_t tp,uint32_t ts)
+{
+	(void)client;
+	if (!rows_have(fp,fs,-11u,2) || !rows_have(tp,ts,0,4)) invalid++;
+	moves++;
+	return (moves==1 && fail==1) || (moves==2 && fail==3);
+}
+static uint32_t create_db(uint32_t client,uint32_t pg,uint32_t icon,uint32_t folder,uint32_t img,uint32_t len)
+{
+	(void)client; (void)icon; (void)img; (void)len;
+	if (pg!=0 || rd32(rd32(folder)+8)!=4) invalid++;
+	creates++;
+	return fail==2;
+}
 int run_tests(void)
 {
 	shell_profile=&profile;
@@ -66,6 +84,18 @@ int run_tests(void)
 	CHECK(has_subfolder(P(rec)));
 	data[0]=P("PCSG00042"); CHECK(!has_subfolder(P(rec)));
 	data[0]=0x9ffffffc; CHECK(has_subfolder(P(rec)));
+	lsdb_move=move_db; lsdb_create=create_db;
+	uint32_t folder=P(rec);
+	for (fail=0;fail<4;fail++) {
+		moves=creates=0;
+		rec[2]=2;
+		mk[0]=(mk_t){.on=1,.folder=-11,.hpage=0,.slot=2,.hslot=4};
+		newfolder_on=1;
+		uint32_t result=dbcreate_call(0,-11u,0,P(&folder),0,0);
+		CHECK(result==(fail!=0) && !invalid && rec[2]==2 && !mk[0].on);
+		CHECK(moves==(fail==1?1:2) && creates==(fail!=1));
+		CHECK(newfolder_on==(fail!=3));
+	}
 	char id[10];
 	fldr_mark(1); CHECK(fldr_alloc(id)==0 && bytes_equal((uint8_t*)id,(uint8_t*)"FLDR00002",10));
 	fldr_next=100000; CHECK(fldr_alloc(id)<0);
