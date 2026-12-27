@@ -1,5 +1,5 @@
 /*
- * nestfolder 1.1.1 - PS Vita (bilinen 3.60+ SceShell duzenleri) LiveArea ic ice klasor eklentisi
+ * nestfolder 1.1.2 - PS Vita (bilinen 3.60+ SceShell duzenleri) LiveArea ic ice klasor eklentisi
  *
  * Ozet:
  *  - Klasor icinde klasor acma (en fazla 2 seviye). Ic klasor acilirken
@@ -155,7 +155,6 @@ static const uint8_t EXPECT_FLDR_PARAM[18] = {0x44,0xf2,0xa1,0x50,0x4e,0xf6,0x98
 static uint32_t shell_seg1;
 static tai_hook_ref_t ref_open, ref_close, ref_fladd, ref_fldel, ref_mkjob, ref_isfolder, ref_capture;
 static tai_hook_ref_t ref_reload, ref_capfin, ref_imgget;
-static SceUID uid_unreg = -1;
 static SceUID uid_ring = -1;
 static SceUID uid_open = -1, uid_close = -1, uid_fladd = -1, uid_fldel = -1, uid_mkjob = -1, uid_isfolder = -1, uid_capture = -1;
 static SceUID uid_reload = -1, uid_capfin = -1, uid_imgget = -1, uid_capcall = -1;
@@ -166,6 +165,10 @@ static tai_hook_ref_t ref_move, ref_moveend, ref_layout;
 static uint32_t gate1_ret, gate2_ret;   /* GATE cagrilarinin donus adresleri (|1) */
 static int snapshot_mode;               /* 1: eski kopya davranisi */
 
+static int span_ok(uint32_t p, uint32_t bytes)
+{
+	return p >= 0x81000000u && p < 0xA0000000u && bytes <= 0xA0000000u - p;
+}
 static int ptr_ok(uint32_t p) { return p >= 0x81000000u && p < 0xA0000000u && (p & 3) == 0; }
 static uint32_t rd32(uint32_t a) { return ptr_ok(a) ? *(const uint32_t *)a : 0; }
 static void cpy32(uint32_t *d, uint32_t src, unsigned n)
@@ -203,9 +206,8 @@ static int slot_take_at(int i, uint32_t h)
 {
 	if (i < 0 || i >= NSLOT || hslots[i].used) return -1;
 	uint32_t obj = rd32(h), ctrl = rd32(h + 4);
-	if (!obj) return -1;
+	if (!ptr_ok(obj) || !ptr_ok(ctrl) || !ptr_ok(ctrl+4)) return -1;
 	slot_rr = (i + 1) % NSLOT;
-	if (!ptr_ok(ctrl + 4)) ctrl = 0;
 	if (ctrl) __atomic_fetch_add((int *)(ctrl + 4), 1, __ATOMIC_SEQ_CST);
 	hslots[i].obj = obj; hslots[i].ctrl = ctrl; hslots[i].rctrl = 0; hslots[i].used = 1;
 	return i;
@@ -273,7 +275,7 @@ static uint32_t real_cont_x(uint32_t item)
 
 /* Bekleyen cizim: ust klasorun icinden alt klasore uygulama atilinca alt
  * klasor ogesinin kopyasi; ust klasor kapanana kadar bekler. */
-#define NPEND 4
+#define NPEND 20
 static uint32_t pend_item[NPEND][0x48 / 4];
 static uint32_t pend_ctrl[NPEND][4];
 static uint32_t pend_cont[NPEND][64];
@@ -341,11 +343,16 @@ static uint32_t build_fake(int k, uint32_t item)
 static void pend_add_x(uint32_t item, uint32_t x)
 {
 	uint32_t rec = rd32(item + 0x34), rc = rd32(item + 0x38);
-	if (!rec || !ptr_ok(rc + 4)) return;
+	if (!ptr_ok(rec) || !ptr_ok(rc) || !ptr_ok(rc + 4) || x == UINT32_MAX ||
+	    rd32(item + 0x20) >= 10) return;
 	for (int i = 0; i < NPEND; i++)
-		if (pend_used[i] && pend_rec[i] == rec) return;   /* zaten bekliyor */
+		if (pend_used[i] && pend_rec[i] == rec) {
+			pend_item[i][0x20 / 4] = rd32(item + 0x20);
+			pend_cont[i][CONT_X_WORD] = x;
+			return;
+		}   /* zaten bekliyor */
 	int k = -1;
-	for (int i = 0; i < NPEND; i++) if (!pend_used[i]) { k = i; break; }
+	for (int i = 0; i < NPEND; i++) if (!pend_used[i] && !pend_late[i]) { k = i; break; }
 	if (k < 0) return;
 	for (int i = 0; i < 64; i++) fake_cont_vt[i] = (uint32_t)nop_fn;
 	fake_cont_vt[0x1c / 4] = (uint32_t)cont_get_x;
@@ -395,9 +402,8 @@ static int dragout_wanted(uint32_t lr, uint32_t parent_obj);
 static void dragout_handoff(uint32_t inner, uint32_t parent_obj, uint32_t parent_ctrl);
 static int skip_closing_capture;
 static uint32_t remove_close_ret;    /* RemoveApp icindeki kapatma cagrisinin donusu */
-static void inner_removed(uint32_t inner, uint32_t pobj, uint32_t pctrl);
+static void inner_removed(uint32_t inner, uint32_t pobj);
 static void find_remove_close(const uint8_t *seg0, const shell_profile_t *p);
-static void install_unreg(SceUID modid, const uint8_t *seg0);
 
 static uint32_t open_hook(uint32_t h, uint32_t a, uint32_t b, uint32_t c)
 {
@@ -413,15 +419,18 @@ static uint32_t open_hook(uint32_t h, uint32_t a, uint32_t b, uint32_t c)
 		if (nest_depth >= MAX_NEST_LEVEL - 1)
 			return 0;
 		/* Yeni olusturulan klasorun icerik sayfasi henuz belli degil */
-		if (!rd32(rd32(obj + 0x34) + 0x4c))
+		if (cur_slot < 0 || !ptr_ok(rd32(rd32(obj + 0x34) + 0x4c)) ||
+		    !ptr_ok(rd32(obj + 0x38)) || !ptr_ok(rd32(obj + 0x38) + 4) ||
+		    rd32(obj + 0x20) >= 10 || rd32(obj + 0x14) != fc)
 			return 0;
 		/* Klasor icinde klasor. Slot alinamazsa orijinal acilisa DUSME:
 		 * o yol Shell'i cokerten yol. Acilisi yoksay. */
 		int s = slot_find_free();
 		if (s < 0) return 0;
 		uint32_t fk = build_fake(s, obj);
+		if (fake_cont[s][CONT_X_WORD] == UINT32_MAX) return 0;
 		if (slot_take_at(s, fk + 0x40) < 0) return 0;
-		if (!snapshot_mode) {
+		{
 			/* Shell asagida acik klasoru kapatip ogeleri yok edecek; kayit
 			 * onlarla birlikte silinmesin diye referans al. */
 			uint32_t rc = rd32(obj + 0x38);
@@ -440,16 +449,17 @@ static uint32_t open_hook(uint32_t h, uint32_t a, uint32_t b, uint32_t c)
 		in_internal = 1;
 		((fn4_t)TAI_NEXT(ref_close))(0, 0, 0, 0);
 		uint32_t pv = *pview;
-		if (pv && ptr_ok(rd32(pv) + 4)) {
+		uint32_t destroy = rd32(rd32(pv) + 4);
+		if (pv && destroy >= shell_seg0_lo && destroy < shell_seg0_hi) {
 			*pview = 0;
-			((void (*)(uint32_t))rd32(rd32(pv) + 4))(pv);
+			((void (*)(uint32_t))destroy)(pv);
 		}
 		r = ((fn4_t)TAI_NEXT(ref_open))((uint32_t)&hslots[s], a, b, c);
 		in_internal = 0;
 	} else if (fc == 0) {
 		nest_clear();
-		r = ((fn4_t)TAI_NEXT(ref_open))(h, a, b, c);
 		cur_slot = slot_take(h);
+		r = ((fn4_t)TAI_NEXT(ref_open))(h, a, b, c);
 	} else {
 		r = ((fn4_t)TAI_NEXT(ref_open))(h, a, b, c);
 	}
@@ -471,11 +481,10 @@ static uint32_t close_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
 	uint32_t gone = closing && remove_close_ret && (lr | 1u) == remove_close_ret &&
 	                is_fake_item(closing) && nest_stack[nest_depth - 1] >= 0
 	                ? hslots[nest_stack[nest_depth - 1]].obj : 0;
-	uint32_t gonectrl = gone ? hslots[nest_stack[nest_depth - 1]].ctrl : 0;
 	uint32_t r = ((fn4_t)TAI_NEXT(ref_close))(a0, a1, a2, a3);
 	if (in_internal || open_folder_now() != 0) return r;
 	if (gone && !is_fake_item(gone)) {
-		inner_removed(closing, gone, gonectrl);
+		inner_removed(closing, gone);
 		closing = 0;
 	}
 	/* Ic klasor kapandi. Shell icerigi app.db'ye yazan isi kapanista kuyruga
@@ -531,10 +540,11 @@ static uint32_t fldel_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
 static int has_subfolder(uint32_t rec)
 {
 	uint32_t fi = rd32(rec + 0x4c), v = rd32(fi), n = rd32(fi + 4);
-	if (!v || n > 64) return 0;
+	if (!ptr_ok(fi) || n > 64 || (n && (!ptr_ok(v) || !span_ok(v, n*12)))) return 1;
 	for (uint32_t i = 0; i < n; i++) {
 		uint32_t p = rd32(v + 12 * i);
-		if (rd32(v + 12 * i + 4) != 9 || !ptr_ok(p & ~3u)) continue;
+		if (rd32(v + 12 * i + 4) != 9) continue;
+		if (!span_ok(p,9)) return 1;
 		const char *t = (const char *)p;
 		int k = 4;
 		if (t[0] != 'F' || t[1] != 'L' || t[2] != 'D' || t[3] != 'R') continue;
@@ -546,13 +556,13 @@ static int has_subfolder(uint32_t rec)
 static uint32_t isfolder_hook(uint32_t item)
 {
 	uint32_t lr = (uint32_t)__builtin_return_address(0) | 1u;
-	uint32_t rec = *(const uint32_t *)(item + 0x34);
-	uint32_t is_folder = (rec && *(const uint32_t *)(rec + 0x24) == 5) ? 1u : 0u;
+	uint32_t rec = rd32(item + 0x34);
+	uint32_t is_folder = (rec && rd32(rec + 0x24) == 5) ? 1u : 0u;
 	if (lr == gate1_ret || lr == gate2_ret) {
 		/* Burada "item" suruklenen oge; donus 1 = birakmayi reddet. */
 		if (open_folder_now() == 0) {
 			/* ana menu: serbest; titleId'si bos klasor baska klasore giremez */
-			if (is_folder && (*(const uint32_t *)(rec + 0x2c) == 0 || has_subfolder(rec))) return 1u;
+			if (!ptr_ok(rec) || (is_folder && (rd32(rec + 0x2c) != 9 || !span_ok(rd32(rec + 0x28),9) || has_subfolder(rec)))) return 1u;
 			return 0u;
 		}
 		return is_folder;                        /* klasor icinde: sadece uygulama */
@@ -591,7 +601,7 @@ static uint32_t capture_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
  *  fc+0x08 yuvalari bu anda bos oldugu icin bitiste arama yapilmaz.
  *  Shell bir ogeyi (onceden resmi varken) zorla yenilerse izleme biter.
  * =================================================================== */
-#define NWATCH 8
+#define NWATCH 24
 typedef struct { uint32_t lo, hi; int state; } watch_t;
 static watch_t watch[NWATCH];
 static int watch_rr, in_reload;
@@ -633,10 +643,11 @@ static uint32_t page_find(uint32_t page, uint32_t lo, uint32_t hi)
 
 static void reload_now(uint32_t item, watch_t *w)
 {
+	if (in_reload) return;
+	w->state = 0;
 	in_reload = 1;
 	((fn4_t)TAI_NEXT(ref_reload))(item, 1, 0, 0);
 	in_reload = 0;
-	w->state = 0;
 	/* Ust klasorun kucuk resmi ic klasorun resmini iceriyor: o cizilirken ic
 	 * klasorun eski resmi onbellekte olabilirdi. Simdi bir kez daha ciz. */
 	if (subicon_on) {
@@ -682,7 +693,7 @@ static uint32_t capfin_hook(uint32_t job, uint32_t a1, uint32_t a2, uint32_t a3)
 	 * ogesi ise klasor acilirken kurulurken yenilenir (reload_hook). */
 	uint32_t r = ((fn4_t)TAI_NEXT(ref_capfin))(job, a1, a2, a3);
 	/* 1.1.0: ust klasor hala aciksa ogesi yuvalarda duruyor: hemen yenile */
-	if (w && w->state == 2) {
+	if (w && w == watch_find(lo, hi) && w->state == 2) {
 		uint32_t it = page_find(open_folder_now(), lo, hi);
 		if (it && rd32(it + 0x40) == it && rd32(it + 0x30)) reload_now(it, w);
 	}
@@ -816,7 +827,7 @@ static void request_capture(uint32_t item)
  *
  *  Uygulama ust klasorden gecip ana ekrana gittiyse ve ust klasorde ic
  *  klasorden baska bir sey yoksa ust klasor de bosalir: onun ana ekrandaki
- *  satiri da eklenir ve ogesi silinir (1.1.1).
+ *  satiri da eklenir ve ogesi silinir (1.1.2).
  *
  *  Kapatmak icin: ux0:data/nestfolder/nodragout
  *  Oge: +0x14 sayfa, +0x20 yuva, +0x34 kayit. Kayit: +0x28 titleId,
@@ -966,7 +977,7 @@ typedef struct { uint32_t data, size, cap, alloc; } pvec_t;   /* paf::vector<int
 static int vec_plus(pvec_t *v, uint32_t *buf, uint32_t src, uint32_t v1, int n2, uint32_t v2)
 {
 	uint32_t d = rd32(src), n = rd32(src + 4);
-	if (!d || n == 0 || n + 2 > KILL_MAX) return 0;
+	if (!ptr_ok(d) || !n || n > KILL_MAX - 2 || !span_ok(d,4*n)) return 0;
 	for (uint32_t i = 0; i < n; i++) buf[i] = rd32(d + 4 * i);
 	buf[n++] = v1;
 	if (n2) buf[n++] = v2;
@@ -979,11 +990,11 @@ static int list_only(uint32_t folder, uint32_t rec)
 	uint32_t fi = fi_of(folder), tid = tid_of(rec);
 	if (!fi || !tid || rd32(fi + 0x10) != 1) return 0;
 	uint32_t v = rd32(fi), n = rd32(fi + 4), len = rd32(rec + 0x2c), hit = 0;
-	if (!v || n > 64) return 0;
+	if (!ptr_ok(v) || n > 64 || !span_ok(v,n*12) || len>64 || !span_ok(tid,len)) return 0;
 	for (uint32_t i = 0; i < n; i++) {
 		uint32_t p = rd32(v + 12 * i), l = rd32(v + 12 * i + 4);
 		if (l == 0) continue;
-		if (hit || l != len || !ptr_ok(p & ~3u) ||
+		if (hit || l != len || !span_ok(p,len) ||
 		    !bytes_equal((const uint8_t *)p, (const uint8_t *)tid, (int)len)) return 0;
 		hit = 1;
 	}
@@ -1000,6 +1011,7 @@ static int home_index(uint32_t item)
 static int rows_have(uint32_t pages, uint32_t slots, uint32_t page, uint32_t slot)
 {
 	uint32_t p = rd32(pages), q = rd32(slots), n = rd32(pages + 4);
+	if (!n || n > KILL_MAX-2 || !ptr_ok(p) || !ptr_ok(q) || !span_ok(p,n*4) || !span_ok(q,n*4)) return 1;
 	for (uint32_t i = 0; i < n; i++)
 		if (rd32(p + 4 * i) == page && rd32(q + 4 * i) == slot) return 1;
 	return 0;
@@ -1025,7 +1037,7 @@ static uint32_t layout_hook(uint32_t ret, uint32_t queue, uint32_t fp, uint32_t 
 	    (!kill_ctx.item || (rd32(kill_ctx.item + 0x14) == kill_ctx.page &&
 	                        rd32(kill_ctx.item + 0x20) == kill_ctx.slot)) &&
 	    rd32(fp + 4) == rd32(fs + 4) && rd32(fp + 4) == rd32(tp + 4) && rd32(fp + 4) == rd32(ts + 4)) {
-		static uint32_t b[4][KILL_MAX];
+		uint32_t b[4][KILL_MAX];
 		pvec_t v[4];
 		uint32_t pobj = kill_ctx.pobj, pid = rd32(pfi + 0x14), hs = rd32(pobj + 0x20);
 		int hx = -1, ok = rd32(pfi + 0x10) >= 2;
@@ -1036,7 +1048,8 @@ static uint32_t layout_hook(uint32_t ret, uint32_t queue, uint32_t fp, uint32_t 
 			ok = hx >= 0 && !rows_have(fp, fs, (uint32_t)hx, hs) && !rows_have(tp, ts, (uint32_t)hx, hs) &&
 			     !rows_have(fp, fs, pid, kill_ctx.slot) && !rows_have(tp, ts, pid, kill_ctx.slot);
 		}
-		if (ok && vec_plus(&v[0], b[0], fp, pid, hx >= 0, (uint32_t)hx) &&
+		if (ok && (int32_t)pid < 0 && !rows_have(fp,fs,pid,kill_ctx.slot) &&
+		    !rows_have(tp,ts,pid,kill_ctx.slot) && vec_plus(&v[0], b[0], fp, pid, hx >= 0, (uint32_t)hx) &&
 		    vec_plus(&v[1], b[1], fs, kill_ctx.slot, hx >= 0, hs) &&
 		    vec_plus(&v[2], b[2], tp, 0xFFFFFFFFu, hx >= 0, 0xFFFFFFFFu) &&
 		    vec_plus(&v[3], b[3], ts, 0xFFFFFFFFu, hx >= 0, 0xFFFFFFFFu)) {
@@ -1067,66 +1080,26 @@ static void list_remove(uint32_t folder, uint32_t rec)
  * yalnizca ana ekranda arar. Ic klasoru ust klasorun listesinden de cikar ve
  * resmini yenile (app.db'den satiri Shell sildi).
  *
- * Ust klasorde baska bir sey yoksa o da silinmeli. SceLsdb'nin sayfa silme
- * cagrisi klasor sayfasinda KULLANILMAZ: kart duzenindeki (iconlayout.ini)
- * butun sayfa numaralarini kaydirir. Bunun yerine Shell app.db'den silmeden
- * hemen once uygulama ic klasorun yerine tasinir (tek islem; bosalan ic
- * klasorun sayfasini SceLsdb siler). Boylece Shell'in "klasorun son
- * uygulamasi" silmesi ust klasoru satiriyla birlikte siler. */
-static uint32_t outer_gone;            /* app.db'den silinen ust klasorun ogesi */
-static fn4_t lsdb_unreg;               /* (istemci, titleId&, klasorle, sayfa*) */
-static fn5_t lsdb_move;                /* (istemci, sayfalar, yuvalar, sayfalar, yuvalar) */
-
-static uint32_t collapse_inner(uint32_t client, uint32_t title)
-{
-	if (nest_depth != 1 || cur_slot < 0 || nest_stack[0] < 0) return 0;
-	uint32_t inner = hslots[cur_slot].obj, pobj = hslots[nest_stack[0]].obj, page = open_folder_now();
-	if (!inner || !is_fake_item(inner) || !pobj || is_fake_item(pobj) || !page ||
-	    open_folder_item() != inner || !ptr_ok(hslots[nest_stack[0]].ctrl + 4)) return 0;
-	uint32_t irec = rd32(inner + 0x34), fi = fi_of(inner), pfi = fi_of(pobj), slot = rd32(inner + 0x20);
-	if (!fi || !pfi || slot >= 10 || rd32(fi + 0x10) != 1 || !list_only(pobj, irec) || home_index(pobj) < 0)
-		return 0;
-	uint32_t k = 10;
-	for (uint32_t i = 0; i < 10; i++)
-		if (rd32(page + 8 + 8 * i)) { if (k < 10) return 0; k = i; }
-	if (k == 10) return 0;
-	uint32_t rec = rd32(rd32(page + 8 + 8 * k) + 0x34), t = rec ? tid_of(rec) : 0, len = rec ? rd32(rec + 0x2c) : 0;
-	if (!t || len != rd32(title + 4) || !ptr_ok(rd32(title) & ~3u) ||
-	    !bytes_equal((const uint8_t *)t, (const uint8_t *)rd32(title), (int)len)) return 0;
-	uint32_t in = rd32(fi + 0x14), out = rd32(pfi + 0x14);
-	uint32_t a[4][2] = {{in, out}, {k, slot}, {out, 0xFFFFFFFFu}, {slot, 0xFFFFFFFFu}};
-	pvec_t v[4];
-	for (int i = 0; i < 4; i++) {
-		v[i].data = (uint32_t)a[i]; v[i].size = 2; v[i].cap = 2; v[i].alloc = rd32(fi + 12);
-	}
-	uint32_t r = lsdb_move(client, (uint32_t)&v[0], (uint32_t)&v[1], (uint32_t)&v[2], (uint32_t)&v[3]);
-	if (r) { nest_log("[nest] emptied outer folder stays: 0x%08X", (unsigned)r); return 0; }
-	return pobj;
-}
-__attribute__((target("thumb"), noinline))
-static uint32_t unreg_call(uint32_t client, uint32_t title, uint32_t whole, uint32_t page)
-{
-	outer_gone = 0;
-	uint32_t pobj = dragout_on && (whole & 0xff) ? collapse_inner(client, title) : 0;
-	uint32_t r = lsdb_unreg(client, title, whole, page);
-	if (r == 0) outer_gone = pobj;
-	return r;
-}
-static void inner_removed(uint32_t inner, uint32_t pobj, uint32_t pctrl)
+ * Let native unregister own the entire deletion. Moving an app before
+ * unregister is not reversible if unregister fails or Shell exits. */
+static fn5_t lsdb_move;
+static void inner_removed(uint32_t inner, uint32_t pobj)
 {
 	uint32_t irec = rd32(inner + 0x34);
-	int both = outer_gone && outer_gone == pobj && list_only(pobj, irec);
-	outer_gone = 0;
-	if (both) { outer_delete(pobj, pctrl); return; }
 	list_remove(pobj, irec);
 	request_capture(pobj);
 }
 
 static int page_opened(uint32_t page)
 {
-	return (((uint32_t (*)(uint32_t))rd32(rd32(page) + 0x24))(page) & 0xff) != 0;
+	uint32_t fn = rd32(rd32(page) + 0x24);
+	return fn >= shell_seg0_lo && fn < shell_seg0_hi && (((fn1_t)fn)(page) & 0xff);
 }
-static int page_index(uint32_t page) { return (int)((fn1_t)rd32(rd32(page) + 0x1c))(page); }
+static int page_index(uint32_t page)
+{
+	uint32_t fn = rd32(rd32(page) + 0x1c);
+	return fn >= shell_seg0_lo && fn < shell_seg0_hi ? (int)((fn1_t)fn)(page) : -1;
+}
 
 /* iconMoveEnd(sayfa, oge&) */
 static uint32_t moveend_hook(uint32_t page, uint32_t icon, uint32_t a2, uint32_t a3)
@@ -1194,7 +1167,7 @@ static uint32_t moveend_hook(uint32_t page, uint32_t icon, uint32_t a2, uint32_t
 			pend_add_x((uint32_t)ho.item, ho.x);
 			if (!now) pend_flush();
 		}
-		if (reopen && open_folder_now() == fc) {
+		if (reopen && cur_slot >= 0 && hslots[cur_slot].obj == ho.pobj && open_folder_now() == fc) {
 			in_internal = 1;
 			((fn4_t)TAI_NEXT(ref_close))(0, 0, 0, 0);
 			((fn4_t)TAI_NEXT(ref_open))((uint32_t)&hslots[cur_slot], 0, 0, 0);
@@ -1722,7 +1695,6 @@ static void install_hooks(void)
 	}
 	install_dragout(ti.modid, seg0, p);
 	find_remove_close(seg0, p);
-	install_unreg(ti.modid, seg0);
 	install_newfolder(ti.modid, seg0, p);
 	install_ring(ti.modid, seg0);
 	nest_log("[nest] hooks: folder=%s list=%s drop=%s icon=%s refresh=%s subicon=%s titleId=%s dragout=%s newfolder=%s ring=%s",
@@ -1825,21 +1797,6 @@ static uint32_t find_lsdb_move(const uint8_t *seg0)
 
 /* RemoveApp'in app.db'den silme cagrisi: yalnizca ust klasor de bosalacaksa
  * araya girilir (collapse_inner) */
-static void install_unreg(SceUID modid, const uint8_t *seg0)
-{
-	enum { CALL = 0xAEDBC };
-	static const uint8_t X_UNREG[] = {0x13,0x9d,0x48,0xf6,0x60,0x40,0xc8,0xf2,0x62,0x10,0x00,0x68,0x29,0x1c,
-	                                  0x00,0x68,0x42,0x46,0x00,0x23};
-	if (!dragout_on || !remove_close_ret || !code_matches(seg0 + CALL - sizeof(X_UNREG), X_UNREG, sizeof(X_UNREG)))
-		return;
-	uint32_t unreg = thumb_blx_target(seg0 + CALL), move = find_lsdb_move(seg0);
-	if (!move || unreg < shell_seg0_lo || unreg >= shell_seg0_hi) return;
-	lsdb_unreg = (fn4_t)unreg;     /* ARM import koprusu */
-	lsdb_move = (fn5_t)move;
-	uid_unreg = redirect_call(modid, seg0, CALL, (const void *)unreg_call);
-}
-
-/* Klasor icinde yeni klasor: hepsi dogrulanir, biri tutmazsa ozellik kapali */
 static void install_newfolder(SceUID modid, const uint8_t *seg0, const shell_profile_t *p)
 {
 	enum { CTOR = 0xD4218, CTOR_END = 0xD4274, SEL = 0xD4792, MAKE_CALL = 0xD47A2, MAKE = 0xD2C58,
@@ -2010,7 +1967,7 @@ static int setup(SceSize args, void *argp)
 	sceIoMkdir(NEST_DATA_DIR, 0777);
 	sceIoRemove(NEST_DATA_DIR "/log.prev.txt");
 	sceIoRename(NEST_LOG_PATH, NEST_DATA_DIR "/log.prev.txt");
-	nest_log("[nest] nestfolder 1.1.1");
+	nest_log("[nest] nestfolder 1.1.2");
 
 	SceIoStat st;
 	if (sceIoGetstat(NEST_DATA_DIR "/delay20", &st) >= 0) {
@@ -2051,7 +2008,6 @@ int module_stop(SceSize args, void *argp)
 	if (uid_menusel >= 0) taiInjectRelease(uid_menusel);
 	if (uid_mkcall >= 0) taiInjectRelease(uid_mkcall);
 	if (uid_dbcall >= 0) taiInjectRelease(uid_dbcall);
-	if (uid_unreg >= 0) taiInjectRelease(uid_unreg);
 	if (uid_move >= 0) taiHookRelease(uid_move, ref_move);
 	if (uid_moveend >= 0) taiHookRelease(uid_moveend, ref_moveend);
 	if (uid_layout >= 0) taiHookRelease(uid_layout, ref_layout);
