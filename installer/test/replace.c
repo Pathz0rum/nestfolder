@@ -1,4 +1,7 @@
 /* Fault injection for the exact stage/publish/rollback helpers. */
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
