@@ -422,63 +422,15 @@ static int same_content(const char *path, const void *data, int len)
 /* Yedegin tamamlandi isareti: yarim yazilirsa silinir, tam yedek sanilmasin */
 static int write_mark(const char *path, const char *text)
 {
-	if (write_all(path, text, (int)strlen(text)) == 0) return 0;
+	if (write_all(path, text, (int)strlen(text)) == 0 &&
+	    same_content(path,text,(int)strlen(text)) && sceIoSync("ux0:",0)>=0) return 0;
 	sceIoRemove(path);
 	return -1;
 }
 
 /* Metin dosyasini guvenli degistir: tmp'ye yaz, dogrula, eskisini .old
  * yapip tmp'yi yerine koy. Basarisizlikta eskisini geri koyar. */
-typedef struct {
-	const char *dst;
-	char tmp[128], old[128];
-	int had, saved, published;
-	fsum_t before, after;
-} change_t;
-
-static int stage(change_t *c, const char *dst, const char *src, const char *text)
-{
-	c->dst = dst;
-	if (strlen(dst)+10 >= sizeof(c->tmp)) return -1;
-	snprintf(c->tmp,sizeof(c->tmp),"%s.nest_tmp",dst);
-	snprintf(c->old,sizeof(c->old),"%s.nest_old",dst);
-	if (exists(c->old)) {
-		LOGE("Previous operation incomplete. Check %s",c->old);
-		return -1;
-	}
-	c->had = exists(dst);
-	if (c->had && file_sum(dst,&c->before)<0) return -1;
-	if (src) return copy_verified(src,c->tmp,&c->after);
-	int n = (int)strlen(text);
-	if (write_all(c->tmp,text,n)<0 || !same_content(c->tmp,text,n)) return -1;
-	return file_sum(c->tmp,&c->after);
-}
-
-static int unchanged(change_t *c)
-{
-	fsum_t now;
-	return c->had ? file_sum(c->dst,&now)==0 && sum_eq(&now,&c->before) : !exists(c->dst);
-}
-
-static int publish(change_t *c)
-{
-	fsum_t got;
-	if (!unchanged(c)) return -1;
-	if (c->had) {
-		if (sceIoRename(c->dst,c->old)<0) return -1;
-		c->saved=1;
-	}
-	if (sceIoRename(c->tmp,c->dst)<0) return -1;
-	c->published=1;
-	return file_sum(c->dst,&got)==0 && sum_eq(&got,&c->after) ? 0 : -1;
-}
-
-static int rollback(change_t *c)
-{
-	if (c->published && sceIoRename(c->dst,c->tmp)<0) return -1;
-	if (c->saved && sceIoRename(c->old,c->dst)<0) return -1;
-	return unchanged(c) ? 0 : -1;
-}
+#include "replace.h"
 
 static fsum_t orig_sum;   /* calisma kopyasi alinirken canli app.db */
 
@@ -502,7 +454,7 @@ static int wait_db_idle(void)
 static int snapshot_live(void)
 {
 	int w = wait_db_idle();
-	if (w == -2) { LOGE(TR("app.db-wal found; unexpected state, nothing done.", "app.db-wal bulundu; beklenmeyen durum, işlem yapılmadı.")); return -1; }
+	if (w == -2) { LOGE(TR("Database sidecar found. No changes made.", "app.db-wal bulundu; beklenmeyen durum, işlem yapılmadı.")); return -1; }
 	if (w < 0) { LOGE(TR("Shell has not finished writing app.db, try again shortly.", "Shell app.db'ye yazmayı bitirmedi, biraz sonra tekrar dene.")); return -1; }
 	sceIoRemove(WORK_DB "-journal");
 	if (copy_verified(LIVE_DB, ORIG_DB, &orig_sum) < 0) {
@@ -646,7 +598,14 @@ static void migrate_old_dirs(void)
 
 static int first_backup(void)
 {
-	if (exists(FIRST_DONE)) return exists(FIRST_DB) ? 0 : -1;
+	if (exists(FIRST_DONE)) {
+		char *info=read_text(FIRST_DONE);
+		int valid=info && exists(FIRST_DB) &&
+		    (strstr(info,"config_ur0=0") || (strstr(info,"config_ur0=1") && exists(FIRST_UR0))) &&
+		    (strstr(info,"config_ux0=0") || (strstr(info,"config_ux0=1") && exists(FIRST_UX0)));
+		free(info);
+		return valid ? 0 : -1;
+	}
 	mkdirs();
 	if (wait_db_idle() != 0) return -2;
 	if (copy_verified(LIVE_DB, FIRST_DB, NULL) < 0 || wait_db_idle()) return -1;
@@ -670,7 +629,7 @@ static int update_backup(void)
 	sceIoRemove(UPD_UR0);
 	sceIoRemove(UPD_UX0);
 	int ur0 = exists(CFG_UR0), ux0 = exists(CFG_UX0);
-	if (wait_db_idle() != 0 || copy_verified(LIVE_DB, UPD_DB, NULL) < 0) return -1;
+	if (wait_db_idle() != 0 || copy_verified(LIVE_DB, UPD_DB, NULL) < 0 || wait_db_idle()) return -1;
 	if (copy_verified(PLUGIN_DST, UPD_PLUGIN, NULL) < 0) return -1;
 	if (ur0 && copy_verified(CFG_UR0, UPD_UR0, NULL) < 0) return -1;
 	if (ux0 && copy_verified(CFG_UX0, UPD_UX0, NULL) < 0) return -1;
@@ -722,7 +681,7 @@ static int plan_cfg(plan_t *p, int which, char *newtext, const char *oldtext)
 	return 0;
 }
 
-/* 0: tamam; -1: durdu, app.db degismedi; -2: app.db yazildiktan sonra durdu */
+/* Stage all files, then publish in dependency order. */
 static int execute_plan(plan_t *p)
 {
 	sceShellUtilLock(SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN | SCE_SHELL_UTIL_LOCK_TYPE_POWEROFF_MENU);
@@ -752,6 +711,14 @@ static int execute_plan(plan_t *p)
 		change_t *c=&changes[count++];
 		if (wait_db_idle() || db_validate(p->db_src)<0 || bump_counter(p->db_src,LIVE_DB)<0 ||
 		    stage(c,LIVE_DB,p->db_src,NULL)<0 || !c->had || !sum_eq(&c->before,&orig_sum)) goto abort;
+	}
+	/* Flatten before disabling the plugin. On installation, publish the plugin first. */
+	if (p->db_src && count>1 && !p->plugin_src &&
+	    (p->delete_plugin || (p->cfg_new[0] && !cfg_plugin_in_main(p->cfg_new[0])) ||
+	     (p->cfg_new[1] && !cfg_plugin_in_main(p->cfg_new[1])))) {
+		change_t db=changes[count-1];
+		memmove(changes+1,changes,(count-1)*sizeof(*changes));
+		changes[0]=db;
 	}
 	if (sceIoSync("ur0:",0)<0 || sceIoSync("ux0:",0)<0) goto abort;
 	while (applied<count) {
@@ -1208,8 +1175,7 @@ static void op_restore(void)
 	if (!sum_eq(&a, &orig_sum)) {
 		if (prepare_restore(&p) < 0) { finish(&p, 1); return; }
 		LOG(TR("app.db will be restored from the first backup.", "app.db ilk yedekten geri yüklenecek."));
-		LOGW(TR("Note: bubbles of apps installed after the first backup may disappear.",
-		        "Not: ilk yedekten sonra kurulan uygulamaların balonları kaybolabilir."));
+		LOG(TR("Restore stops if app lists differ.", "Uygulama listeleri farklıysa geri yükleme durur."));
 	} else {
 		LOG(TR("app.db is the same as the first backup.", "app.db ilk yedekle aynı."));
 	}
@@ -1428,10 +1394,7 @@ static int confirm_restore_update(void)
 	       "that update (folders, order, names) is lost.",
 	       "• app.db, %s ile değiştirilecek. O güncellemeden sonra ana ekranda yapılan "
 	       "tüm değişiklikler (klasörler, sıralama, adlar) kaybolur."), UPD_DB);
-	LOG(TR("• Bubbles of apps installed after the update may disappear from the "
-	       "home screen; the apps themselves are not deleted.",
-	       "• Güncellemeden sonra kurulan uygulamaların balonları ana ekrandan kaybolabilir; "
-	       "uygulamaların kendisi silinmez."));
+	LOG(TR("Restore stops if app lists differ.", "Uygulama listeleri farklıysa geri yükleme durur."));
 	LOG(TR("• The plugin and config.txt are not changed.", "• Eklenti ve config.txt değişmez."));
 	LOG(TR("• The current app.db is kept as %s.", "• Şu anki app.db, %s olarak saklanır."), ORIG_DB);
 	confirm_restart_note();
@@ -1520,10 +1483,7 @@ static int confirm_restore(void)
 	       "the first backup (folders, order, names) is lost.",
 	       "• app.db, %s/app.db ile değiştirilecek. İlk yedekten sonra ana ekranda yapılan "
 	       "tüm değişiklikler (klasörler, sıralama, adlar) kaybolur."), FIRST_DIR);
-	LOG(TR("• Bubbles of apps installed after the first backup may disappear from the "
-	       "home screen; the apps themselves are not deleted.",
-	       "• İlk yedekten sonra kurulan uygulamaların balonları ana ekrandan kaybolabilir; "
-	       "uygulamaların kendisi silinmez."));
+	LOG(TR("Restore stops if app lists differ.", "Uygulama listeleri farklıysa geri yükleme durur."));
 	LOG(TR("• config.txt goes back to its first backup state (if the plugin line was "
 	       "not there, it is removed). The plugin file is not deleted.",
 	       "• config.txt ilk yedekteki haline döner (eklenti satırı orada yoksa silinir). "
@@ -1691,6 +1651,8 @@ int main(void)
 		fatal_screen(TR("Cannot register the SQLite file layer.", "SQLite dosya katmanı kaydedilemedi."), NULL);
 	db_set_vfs(NEST_VFS_NAME);
 
+	if (exists(LIVE_DB ".nest_old") || exists(CFG_UR0 ".nest_old") || exists(CFG_UX0 ".nest_old") || exists(PLUGIN_DST ".nest_old"))
+		fatal_screen("Interrupted installation. Preserve .nest_old files.", "Check backups before continuing.");
 	if (!exists(LIVE_DB))
 		fatal_screen(TR("Cannot read ur0:shell/db/app.db.", "ur0:shell/db/app.db okunamıyor."),
 		             TR("'Enable Unsafe Homebrew' must be on in HENkaku settings.",
