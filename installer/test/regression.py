@@ -68,6 +68,15 @@ with TemporaryDirectory() as tmp:
     run('adopt','r=0',p,q)
     assert sql(p,'PRAGMA user_version')==[(2000,)]
     assert sql(p,'SELECT val FROM tbl_config WHERE ikey=1')==[('card2',)]
+    for value in ("x'010002'", "123", "NULL"):
+        sql(q,"UPDATE tbl_config SET val="+value+" WHERE ikey=1")
+        run('adopt','r=0',p,q)
+        assert sql(p,'SELECT typeof(val),val FROM tbl_config WHERE ikey=1')==sql(q,'SELECT typeof(val),val FROM tbl_config WHERE ikey=1')
+    for i in range(2,80):
+        sql(q,f"INSERT INTO tbl_appinfo_page(pageId,pageNo) VALUES({500+i},{i})")
+    run('stats','free=780',q)
+    run('unnest','r=0 moved=2',q)
+    print('PASS binary, integer and NULL card IDs, 80 home pages')
     for kind, result in [('missing','r=0 repaired=1'),('dup','r=-1 repaired=0')]:
         q=base/(kind+'.db')
         make(q)
